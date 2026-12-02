@@ -6,6 +6,8 @@
 #include <memory>
 #include <chrono>
 #include <fstream>
+#include <atomic>
+#include <thread>
 
 #include "oslowlevelsdk.grpc.pb.h"
 #include "grpcpp/channel.h"
@@ -41,7 +43,7 @@ OSLowLevelSdkClient::OSLowLevelSdkClient(const std::string &serverAddress, const
 }
 
 void OSLowLevelSdkClient::StreamObservatoryStatus(int minimumIntervalMicroseconds, int timeoutMilliseconds,
-                                                  const std::function<void(
+                                                  const std::function<bool(
                                                       oslowlevelsdk::V1ObservatoryStatus)> &callback) {
   oslowlevelsdk::V1StreamObservatoryStatusRequest request;
   request.set_minimum_interval_microseconds(minimumIntervalMicroseconds);
@@ -88,8 +90,9 @@ void OSLowLevelSdkClient::StreamObservatoryStatus(int minimumIntervalMicrosecond
       break;
     }
 
-    if (gotTag == reinterpret_cast<void *>(2)) {
-      callback(response);
+    if (gotTag == reinterpret_cast<void *>(2) && !callback(response)) {
+      context.TryCancel();
+      break;
     }
   }
 
@@ -98,7 +101,8 @@ void OSLowLevelSdkClient::StreamObservatoryStatus(int minimumIntervalMicrosecond
   reader->Finish(&finishStatus, reinterpret_cast<void *>(3));
   cq.Next(&gotTag, &ok);
 
-  if (!finishStatus.ok()) {
+  // CANCELLED is how this client ends the stream itself
+  if (!finishStatus.ok() && finishStatus.error_code() != grpc::StatusCode::CANCELLED) {
     std::cerr << "Stream ended with error: " << finishStatus.error_message() << std::endl;
   }
 
@@ -117,4 +121,52 @@ void OSLowLevelSdkClient::ApplyMountOffsets(bool isRelative, double primaryOffse
   grpc::Status status = stub->V1ApplyMountOffsets(&context, request, &response);
 
   std::cout << "GRPC Status Code: " << status.error_code() << ", Response code: " << response.code() << std::endl;
+}
+
+// Engages the mount, then sends a message every 100 ms until nextMessage returns false or the controller takes the
+// mount back. Each message is valid for 500 ms, so a few late messages do not stop the mount.
+template <typename Message>
+void streamTrajectory(grpc::ClientReaderWriter<Message, oslowlevelsdk::V1MountTrajectoryEvent> &stream,
+                      const OSLowLevelSdkClient::NextMessage<Message> &nextMessage) {
+  oslowlevelsdk::V1MountTrajectoryEvent engaged;
+  if (stream.Read(&engaged) && engaged.type() == oslowlevelsdk::V1MountTrajectoryEvent::TYPE_ENGAGED) {
+    std::atomic<bool> released = false;
+    std::thread events([&stream, &released] {
+      oslowlevelsdk::V1MountTrajectoryEvent event;
+      while (stream.Read(&event)) {
+      }
+      released = true;
+    });
+
+    auto start = std::chrono::system_clock::now();
+    while (!released) {
+      auto now = std::chrono::system_clock::now();
+      Message message;
+      message.mutable_reference_time()->set_seconds(std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count());
+      message.mutable_reference_time()->set_nanos(std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count() % 1000000000);
+      message.set_valid_for_milliseconds(500);
+      if (!nextMessage(std::chrono::duration<double>(now - start).count(), engaged, message)) {
+        break;
+      }
+      stream.Write(message);
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+
+    stream.WritesDone();
+    events.join();
+  }
+
+  stream.Finish();
+}
+
+void OSLowLevelSdkClient::StreamMountTrajectory(const NextMessage<oslowlevelsdk::V1MountTrajectory> &nextMessage) {
+  grpc::ClientContext context;
+  auto stream = stub->V1StreamMountTrajectory(&context);
+  streamTrajectory(*stream, nextMessage);
+}
+
+void OSLowLevelSdkClient::StreamSkyTrajectory(const NextMessage<oslowlevelsdk::V1SkyTrajectory> &nextMessage) {
+  grpc::ClientContext context;
+  auto stream = stub->V1StreamSkyTrajectory(&context);
+  streamTrajectory(*stream, nextMessage);
 }

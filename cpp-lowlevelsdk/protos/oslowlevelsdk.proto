@@ -14,223 +14,57 @@ service ObservatoryService {
   // Returns a one-time snapshot of the current state of all relevant observatory axes.
   // Ideal for status polling or initial synchronization.
   rpc V1GetObservatoryStatus (EmptyRequest) returns (V1ObservatoryStatus);
-  // Applies a set of positional offsets to each mount axis.
+  // Applies a set of positional offsets to each mount axis. Offsets act while the client controls the mount (see
+  // V1StreamMountTrajectory) and while the motion controller follows a path it was sent, e.g. from PWI4 with "Send
+  // trajectories". Direct gotos are not offset. Offsets are slewed in rather than applied as a step, and persist until
+  // set again.
   rpc V1ApplyMountOffsets(V1ApplyMountOffsetsRequest) returns (V1Status);
-  // Enables the motor on the primary mount axis (right ascension or azimuth).
-  rpc V1EnablePrimaryMountAxis (EmptyRequest) returns (V1Status);
-  // Disables the motor on the primary mount axis.
-  rpc V1DisablePrimaryMountAxis (EmptyRequest) returns (V1Status);
-  // Enables the motor on the secondary mount axis (declination or elevation).
-  rpc V1EnableSecondaryMountAxis (EmptyRequest) returns (V1Status);
-  // Disables the motor on the secondary mount axis.
-  rpc V1DisableSecondaryMountAxis (EmptyRequest) returns (V1Status);
-  // Commands the mount to move to a specified target, either in equatorial (RA/DEC)
-  // or horizontal (Az/El) coordinates. Coordinates are provided in the GotoRequest.
-  rpc V1GotoMountCoordinates (V1GotoMountCoordinatesRequest) returns (V1Status);
-  // Stops motion on one or more axes based on the StopRequest.
-  // Supports different stop types.
-  rpc V1StopMount (V1StopMountRequest) returns (V1Status);
-  // Commands the mount to move to its pre-configured park position.
-  rpc V1ParkMount (V1ParkMountRequest) returns (V1Status);
-  // Sets the current position of the mount as the new park position.
-  // Future park commands will return to this position.
-  rpc V1SetMountPark (EmptyRequest) returns (V1Status);
+  // Hands both mount axes to the client for as long as the call is open, and drives them along the trajectory the
+  // client streams.
+  //
+  // 1. Opening the call engages the axes: the controller switches the drives to cyclic synchronous position mode and
+  //    holds the axes where they are. It enables disabled drives and first brings moving axes to rest. The motors
+  //    are turned off briefly during the switch. Messages sent before the ENGAGED event are ignored.
+  // 2. ENGAGED reports the held positions. Start the trajectory there.
+  // 3. Each message replaces the trajectory. Every 1 ms cycle the controller evaluates the most recent message at the
+  //    time the drives take the new target, dt = now - reference_time:
+  //      position = A + B*dt + C*dt^2/2,  velocity = B + C*dt,  acceleration = C
+  //    Any update rate works, from 1 kHz down to about one message per second, as long as valid_for_milliseconds
+  //    covers the gap to the next message. A difference between consecutive messages at the current time is blended
+  //    out over 100 ms; above 0.05 degrees the trajectory stops instead.
+  // 4. The trajectory stops, decelerating to rest at the mount's configured maximum acceleration, when the last
+  //    message's validity runs out, when it jumps, when it exceeds the mount's configured maximum velocity, or early
+  //    enough to stay inside the mount's software limits. The axes then hold, STOPPED gives the reason, and the next
+  //    message starts a new trajectory from the held position.
+  // 5. Closing the client side of the call stops the axes, hands them back to the controller (again turning
+  //    the motors off briefly) with the motors on, sends RELEASED and ends the call with OK.
+  //
+  // The controller also hands the axes back on its own when a stop or safety action arrives from another source,
+  // when a drive is disabled or stops following, or when the call breaks; RELEASED gives the reason when the call is
+  // still open, and the call then ends with CANCELLED. A message whose velocity already exceeds the maximum ends the
+  // call with INVALID_ARGUMENT. One call at a time, across both trajectory calls. A stop, goto, park or disable from
+  // the controller takes the mount back (STOP_COMMAND or DRIVE_NOT_ENABLED); put the unit in manual operation so that
+  // nothing else commands the mount.
+  rpc V1StreamMountTrajectory (stream V1MountTrajectory) returns (stream V1MountTrajectoryEvent);
 
-  // Enable motor control for the enclosure shutter axis.
-  rpc V1EnableEnclosureShutterAxis (EmptyRequest) returns (V1Status);
-  // Disable motor control for the enclosure shutter axis.
-  rpc V1DisableEnclosureShutterAxis (EmptyRequest) returns (V1Status);
-  // Command the shutter to open using optional motion overrides.
-  rpc V1OpenEnclosureShutter (V1MotionOverrides) returns (V1Status);
-  // Command the shutter to close using optional motion overrides.
-  rpc V1CloseEnclosureShutter (V1MotionOverrides) returns (V1Status);
-  // Stop the shutter axis immediately or gracefully based on overrides.
-  rpc V1StopEnclosureShutter (V1MotionOverrides) returns (V1Status);
-  // Synchronize the current enclosure window frame axis to match the mount.
-  rpc V1SyncEnclosureWindowAxisToMount (EmptyRequest) returns (V1Status);
-
-  // Enable motor control for the rotator.
-  rpc V1EnableRotator (V1RotatorRequest) returns (V1Status);
-  // Disable motor control for the rotator.
-  rpc V1DisableRotator (V1RotatorRequest) returns (V1Status);
-  // Moves the rotator to the specified position.
-  rpc V1GotoRotatorMechanicalPosition (V1GotoRotatorRequest) returns (V1Status);
-  // Moves the rotator to a specified sky angle and continuously rotates to maintain the orientation
-  rpc V1GotoRotatorSkyAngle (V1GotoRotatorSkyAngleRequest) returns (V1Status);
-  // Stops any ongoing rotator movement.
-  rpc V1StopRotator (V1RotatorRequest) returns (V1Status);
-
-  // Enable motor control for the focuser.
-  rpc V1EnableFocuser (V1FocuserRequest) returns (V1Status);
-  // Disable motor control for the focuser.
-  rpc V1DisableFocuser (V1FocuserRequest) returns (V1Status);
-  // Moves the focuser to the specified position.
-  rpc V1GotoFocuserPosition (V1GotoFocuserPositionRequest) returns (V1Status);
-  // Stops any ongoing focuser movement.
-  rpc V1StopFocuser (V1FocuserRequest) returns (V1Status);
+  // Drive the mount along a trajectory on the sky. Works like V1StreamMountTrajectory (same session, events, mount
+  // offsets and limits), but each message gives a position on the sky, and the controller applies its mount
+  // model, refraction and encoder offsets and chooses the azimuth cable wrap turn (or takes the client's). The
+  // controller converts every message into an axis trajectory over its validity, so the axes follow the sky motion,
+  // not a straight line in axis angles. A message whose axis velocity would exceed the mount's maximum, e.g. azimuth
+  // near the zenith, stops the trajectory with VELOCITY_LIMIT and the axes hold; the call stays open.
+  // Events report raw axis positions, like the status.
+  rpc V1StreamSkyTrajectory (stream V1SkyTrajectory) returns (stream V1MountTrajectoryEvent);
 }
 
-// Configuration service allows setting default parameters for devices.
-service ConfigurationService {
-  // Set the default motion configuration for mount axes.
-  rpc V1SetDefaultMountMotionParameters (V1MountMotionParameters) returns (V1Status);
-  // Set the default motion configuration for enclosure axes.
-  rpc V1SetDefaultEnclosureMotionParameters (V1EnclosureMotionParameters) returns (V1Status);
-  // Set the default motion configuration for focuser axis.
-  rpc V1SetDefaultFocuserMotionParameters (V1FocuserMotionParameters) returns (V1Status);
-  // Set the default motion configuration for rotator axis.
-  rpc V1SetDefaultRotatorMotionParameters (V1RotatorMotionParameters) returns (V1Status);
-  // Sets the active clock source used for system time synchronization.
-  // This allows switching between sources like PTP, GPS, PPS, or NTP based on availability and precision requirements.
-  rpc V1SetClockSource (V1ChangeClockSourceRequest) returns (V1Status);
-}
-
-// MountModelService allows manipulation and updating of the mount’s pointing model.
+// MountModelService allows manipulation and updating of the mount model.
 service MountModelService {
-  // Adds a new model point used to refine pointing accuracy.
-  rpc V1AddPoint (V1PointRequest) returns (V1Status);
-  // Removes an existing model point.
-  rpc V1RemovePoint (V1PointRequest) returns (V1Status);
-  // Updates the data of a specific model point by index.
-  rpc V1UpdatePoint (V1UpdatePointRequest) returns (V1Status);
-  // Returns the current mount model points
-  rpc V1GetModel (EmptyRequest) returns (V1MountModelResponse);
-  // Replaces the entire pointing model with a new set of points.
-  rpc V1UpdateModel (V1UpdateModelRequest) returns (V1Status);
   // Send a complete mount model exported from PointXP
-  // Overwrites the pointing model from edge controller with a custom model for all low level sdk interactions until edge controller is restarted
+  // Overwrites the mount model from edge controller with a custom model for all low level sdk interactions until edge controller is restarted
   rpc V1ReplaceModel (V1MountModelReplaceRequest) returns (V1Status);
 }
 
 message EmptyRequest {}
-
-message TextRequest {
-  string content = 1;
-}
-
-// Overrides for motion commands.
-message V1MotionOverrides {
-  // Desired maximum velocity in encoder counts per second.
-  optional double target_velocity_counts_per_sec = 1;
-  // Acceleration rate in encoder counts per second squared.
-  optional double acceleration_counts_per_sec = 2;
-  // Deceleration rate in encoder counts per second squared.
-  optional double deceleration_counts_per_sec = 3;
-}
-message V1GotoMountCoordinatesRequest {
-  // Parameters for primary axis motion.
-  optional V1MotionOverrides primary_axis = 1;
-  // Parameters for secondary axis motion.
-  optional V1MotionOverrides secondary_axis = 2;
-  // Goto coordinates in a topocentric reference frame
-  optional V1TopocentricCoordinates topocentric = 3;
-  // Goto coordinates in a eme2000 reference frame
-  optional V1EME2000Coordinates eme2000 = 4;
-}
-
-message V1TopocentricCoordinates {
-  // Topocentric azimuth in radians.
-  optional double topocentric_az = 1;
-  // Topocentric elevation in radians.
-  optional double topocentric_el = 2;
-
-}
-message V1EME2000Coordinates {
-  // Right ascension in the EME2000 celestial frame.
-  optional double eme2000_ra = 1;
-  // Declination in the EME2000 celestial frame.
-  optional double eme2000_dec = 2;
-}
-
-message V1RotatorRequest {
-  // The identifier of the rotator when there is more than one present in the observatory
-  int32 id = 1;
-}
-
-message V1GotoRotatorRequest {
-  // The identifier of the rotator when there is more than one present in the observatory
-  int32 id = 1;
-  // The absolute mechanical rotator position in radians
-  double position_radians = 2;
-}
-
-message V1GotoRotatorSkyAngleRequest {
-  // The identifier of the rotator when there is more than one present in the observatory
-  int32 id = 1;
-  // The sky angle the rotator should move to in radians
-  double sky_angle_radians = 2;
-}
-
-message V1FocuserRequest {
-  // The identifier of the focuser when there is more than one present in the observatory
-  int32 id = 1;
-}
-
-message V1GotoFocuserPositionRequest {
-  // The identifier of the focuser when there is more than one present in the observatory
-  int32 id = 1;
-  // If true, the supplied position value will be a relative position and added to the current focuser position.
-  // If false, the supplied position will be an absolute mechanical focuser position.
-  bool is_relative = 2;
-  double position = 3;
-}
-
-enum V1StopType {
-  // Graceful stop using deceleration motion parameters
-  V1_STOP_TYPE_DEFAULT = 0;
-  // Full stop by immediately engaging brakes if present and disabling the axis if brakes engaged
-  V1_STOP_TYPE_EMERGENCY = 1;
-}
-
-// Request to change the observatory's active clock source.
-message V1ChangeClockSourceRequest {
-  // The desired clock source to use for system time synchronization.
-  V1ClockSource source = 1;
-}
-
-enum V1ClockSource {
-  // Precision Time Protocol (IEEE 1588) — ideal for sub-microsecond synchronization
-  // over local networks. Requires network hardware and switches that support PTP.
-  V1_CLOCK_SOURCE_PTP = 0;
-  // Global Positioning System — uses an external GPS receiver to discipline the system clock.
-  // GPS can provide accurate time even in isolated environments, but requires an outdoor antenna
-  // with clear sky visibility and may introduce higher latency than PTP.
-  V1_CLOCK_SOURCE_GPS = 1;
-  // Pulse-Per-Second (PPS) — typically derived from a GPS receiver or atomic clock.
-  // Provides highly stable timing signals, often used in combination with NMEA or other time sources
-  // to discipline the system clock. PPS requires hardware support and low-jitter signal handling.
-  V1_CLOCK_SOURCE_PPS = 2;
-  // Network Time Protocol — standard internet-based time sync method with millisecond-level precision.
-  // Easy to set up and broadly compatible, but less precise and more susceptible to network jitter
-  // compared to PTP or GPS.
-  V1_CLOCK_SOURCE_NTP = 3;
-}
-
-message V1AxisStop {
-  // Type of stop to perform.
-  V1StopType stop_type = 1;
-  // Optional override for motion parameters.
-  // If not set the default motion parameters set via the Configuration Service is used.
-  optional V1MotionOverrides motion_overrides = 2;
-}
-
-message V1StopMountRequest {
-  // Optional override for primary axis motion parameters.
-  // If not set the default motion parameters set via the Configuration Service is used.
-  optional V1AxisStop primary_axis = 1;
-  // Optional override for secondary axis motion parameters.
-  // If not set the default motion parameters set via the Configuration Service is used.
-  optional V1AxisStop secondary_axis = 2;
-}
-
-message V1ParkMountRequest {
-  // Optional override for primary axis motion parameters.
-  // If not set the default motion parameters set via the Configuration Service is used.
-  optional V1MotionOverrides primary_axis = 1;
-  // Optional override for secondary axis motion parameters.
-  // If not set the default motion parameters set via the Configuration Service is used.
-  optional V1MotionOverrides secondary_axis = 2;
-}
 
 // Request message for streaming observatory status updates.
 message V1StreamObservatoryStatusRequest {
@@ -253,6 +87,69 @@ message V1ApplyMountOffsetsRequest {
   optional double mount_secondary_offset_radians = 3;
 }
 
+// Trajectory coefficients for one axis, in the raw axis frame of encoder_mount_*_radians: no mount model or
+// refraction, and the azimuth axis in its cable wrap range.
+message V1AxisTrajectory {
+  // A: position at the reference time.
+  double position_radians = 1;
+  // B: velocity at the reference time.
+  double velocity_radians_per_second = 2;
+  // C: constant acceleration.
+  double acceleration_radians_per_second_squared = 3;
+}
+
+message V1MountTrajectory {
+  // Time the coefficients refer to, in UTC like the status timestamp. Clients on PTP time (TAI) subtract the
+  // current TAI-UTC offset (37 s). Must lie within 1 s of the controller's time.
+  google.protobuf.Timestamp reference_time = 1;
+  // Required. Primary (Azimuth/RA) axis.
+  V1AxisTrajectory primary = 2;
+  // Required. Secondary (Elevation/Dec) axis.
+  V1AxisTrajectory secondary = 3;
+  // How long the controller may follow these coefficients without a newer message, at most 5000. Pick it from
+  // the update interval with room for a few late messages. 0 uses the controller's default of 50 ms.
+  uint32 valid_for_milliseconds = 4;
+}
+
+message V1SkyTrajectory {
+  // Time the coefficients refer to, in UTC; as V1MountTrajectory.reference_time.
+  google.protobuf.Timestamp reference_time = 1;
+  // As V1MountTrajectory.valid_for_milliseconds.
+  uint32 valid_for_milliseconds = 2;
+  // Required: the frame of this message's coefficients.
+  oneof frame {
+    V1HorizontalTrajectory horizontal = 3;
+    V1EquatorialTrajectory equatorial = 4;
+  }
+}
+
+// Topocentric azimuth (north 0, east pi/2) and elevation, e.g. for satellites.
+message V1HorizontalTrajectory {
+  V1AxisTrajectory azimuth = 1;
+  V1AxisTrajectory elevation = 2;
+  // True: the elevation already includes atmospheric refraction (observed). False: geometric elevation, which the
+  // controller refracts with its model.
+  bool refracted = 3;
+  V1AzimuthWrap wrap = 4;
+}
+
+// Right ascension and declination in ICRS (J2000), e.g. for stars and comets. The controller applies precession,
+// nutation, aberration and refraction. Zero rates track a fixed target sidereally.
+message V1EquatorialTrajectory {
+  V1AxisTrajectory right_ascension = 1;
+  V1AxisTrajectory declination = 2;
+}
+
+// Which cable wrap turn the azimuth axis takes.
+enum V1AzimuthWrap {
+  // The controller takes the turn closest to where the azimuth axis is when the first message arrives, within its
+  // software limits, and keeps the axis continuous from there.
+  V1_AZIMUTH_WRAP_AUTO = 0;
+  // The azimuth is unwrapped and selects the turn: -10 and 350 degrees are different cable wrap positions. The mount
+  // model only moves the axis by a small angle from it. A turn outside the software limits stops with SOFT_LIMIT.
+  V1_AZIMUTH_WRAP_AS_GIVEN = 1;
+}
+
 // The `Status` type defines a logical error model that is suitable for
 // different programming environments, including REST APIs and RPC APIs. It is
 // used by [gRPC](https://github.com/grpc). Each `Status` message contains
@@ -273,6 +170,66 @@ message V1Status {
   // A list of messages that carry the error details.  There is a common set of
   // message types for APIs to use.
   repeated google.protobuf.Any details = 3;
+}
+
+// How the mount's motion is controlled.
+enum V1MountControl {
+  // The controller plans the motion itself: gotos, tracking, parking. Independent of the unit's manual or automatic
+  // operation, which only says whether the unit runs tasks on its own.
+  V1_MOUNT_CONTROL_MANAGED = 0;
+  // A V1StreamMountTrajectory or V1StreamSkyTrajectory call is open: the client's trajectories go to the drives, or
+  // the axes hold between them. Includes the brief switch-over at the start and end of the call.
+  V1_MOUNT_CONTROL_PASSTHROUGH = 1;
+}
+
+// Why a trajectory stopped, or why the mount was handed back (V1MountTrajectoryEvent).
+enum V1TrajectoryStopReason {
+  V1_TRAJECTORY_STOP_REASON_NONE = 0;
+  // The client closed the call.
+  V1_TRAJECTORY_STOP_REASON_RELEASED = 1;
+  // No new message arrived in time.
+  V1_TRAJECTORY_STOP_REASON_STALE = 2;
+  // A message jumped more than 0.05 degrees away from the current target.
+  V1_TRAJECTORY_STOP_REASON_STEP_LIMIT = 3;
+  // Messages were lost between the SDK server and the motion controller.
+  V1_TRAJECTORY_STOP_REASON_COMMAND_OVERRUN = 4;
+  // The controller took the mount back: any stop, goto or park from the user interface or a task ends the call.
+  V1_TRAJECTORY_STOP_REASON_STOP_COMMAND = 5;
+  // A drive was disabled while the call held the mount; it stays disabled.
+  V1_TRAJECTORY_STOP_REASON_DRIVE_NOT_ENABLED = 6;
+  // The drive did not switch to cyclic synchronous position mode.
+  V1_TRAJECTORY_STOP_REASON_MODE_SWITCH_FAILED = 7;
+  // The message was invalid, e.g. a reference time too far from now or a value that is not finite.
+  V1_TRAJECTORY_STOP_REASON_INVALID_COMMAND = 8;
+  // Not reported any more: the engage brings moving axes to rest first. Kept for its number.
+  V1_TRAJECTORY_STOP_REASON_AXIS_MOVING = 9;
+  // The drive stopped following the commanded position, e.g. a halt input or a safety function.
+  V1_TRAJECTORY_STOP_REASON_DRIVE_NOT_FOLLOWING = 10;
+  // The trajectory would have carried an axis past the mount's software limits; it stopped inside them.
+  V1_TRAJECTORY_STOP_REASON_SOFT_LIMIT = 11;
+  // The trajectory's velocity exceeded the mount's configured maximum (with 1 % allowance for rounding), e.g. a
+  // message's acceleration carried it past the maximum when no newer message followed in time.
+  V1_TRAJECTORY_STOP_REASON_VELOCITY_LIMIT = 12;
+}
+
+// What happened on a V1StreamMountTrajectory call.
+message V1MountTrajectoryEvent {
+  enum Type {
+    TYPE_UNSPECIFIED = 0;
+    // Both axes are held by the client; positions are where they hold.
+    TYPE_ENGAGED = 1;
+    // The trajectory stopped and the axes hold; reason says why.
+    TYPE_STOPPED = 2;
+    // The axes are back under the controller's control; reason says why. The call ends after this event.
+    TYPE_RELEASED = 3;
+  }
+  Type type = 1;
+  V1TrajectoryStopReason reason = 2;
+  // Raw axis angles at the event, in the frame of encoder_mount_*_radians.
+  double primary_position_radians = 3;
+  double secondary_position_radians = 4;
+  // Time of the status sample the event was taken from.
+  google.protobuf.Timestamp timestamp = 5;
 }
 
 message V1NamedAxisStatus {
@@ -314,6 +271,21 @@ message V1DetailedAxisStatus {
 
   // The currently-applied target offset, in radians.
   double target_offset_radians = 7;
+
+  // The target position the controller sent to the drive in this cycle, in encoder counts. While a trajectory
+  // runs, this is the evaluated trajectory including the offset.
+  int32 position_target_counts = 8;
+
+  // Reference time of the last trajectory message applied to this axis.
+  google.protobuf.Timestamp trajectory_reference_time = 9;
+
+  // Number of the last trajectory message handled on this axis (applied or refused), counting all messages the
+  // server received.
+  uint64 trajectory_sequence = 10;
+
+  // The drive's CiA 402 statusword (object 0x6041), e.g. operation enabled (bits 0-2, 5), fault (bit 3) and, in
+  // cyclic synchronous position mode, following the target (bit 12).
+  uint32 drive_statusword = 11;
 }
 
 // Status message containing information about multiple axes.
@@ -328,20 +300,20 @@ message V1ObservatoryStatus {
   double encoder_mount_secondary_radians = 3;
 
   // The computed apparent azimuth angle in radians, transformed from the encoder
-  // position using the currently-loaded pointing model.
+  // position using the currently-loaded mount model.
   double apparent_mount_azimuth_radians = 4;
 
   // The computed apparent elevation angle in radians, transformed from the encoder
-  // position using the currently-loaded pointing model.
+  // position using the currently-loaded mount model.
   double apparent_mount_elevation_radians = 5;
 
   // The computed J2000 right ascension, in radians.
-  // Transformed from the encoder position using the currently-loaded pointing model and
+  // Transformed from the encoder position using the currently-loaded mount model and
   // the current timestamp.
   double right_ascension_j2000_radians = 6;
 
   // The computed J2000 declination, in radians.
-  // Transformed from the encoder position using the currently-loaded pointing model and
+  // Transformed from the encoder position using the currently-loaded mount model and
   // the current timestamp.
   double declination_j2000_radians = 7;
 
@@ -367,81 +339,10 @@ message V1ObservatoryStatus {
   repeated V1NamedAxisStatus focuser_axis = 14;
 
   int64 total_loops = 15;
-}
 
-// Contains a single model point used for calibration.
-message V1PointRequest {
-  // Right Ascension of the observed position (radians).
-  double right_ascension_radians = 1;
-  // Declination of the observed position (radians).
-  double declination_radians = 2;
-  // Local Sidereal Time at the time of observation.
-  double local_sidereal_time = 3;
-  // Julian Date of the observation.
-  double julian_day = 4;
-  // Encoder position for the azimuth/RA axis.
-  double theta_encoder = 5;
-  // Encoder position for the elevation/Dec axis.
-  double phi_encoder = 6;
+  // How the mount's motion is controlled.
+  V1MountControl mount_control = 16;
 }
-
-// Update a model point by index with new parameters.
-message V1UpdatePointRequest {
-  // Index of the model point to update.
-  int32 index = 1;
-  // Right Ascension of the observed position (radians).
-  double right_ascension_radians = 2;
-  // Declination of the observed position (radians).
-  double declination_radians = 3;
-  double local_sidereal_time = 4;
-  // Julian Date of the observation.
-  double julian_day = 5;
-  // Encoder position for the azimuth/RA axis.
-  double theta_encoder = 6;
-  // Encoder position for the elevation/Dec axis.
-  double phi_encoder = 7;
-}
-
-// Response containing all points in the currently used mount model.
-message V1MountModelResponse {
-  // List of points in the current model.
-  repeated V1PointRequest points = 1;
-}
-
-// Request containing a complete list of pointing model points.
-message V1UpdateModelRequest {
-  // List of new points to replace the current model.
-  repeated V1PointRequest points = 1;
-}
-
-// Default mount motion settings.
-message V1MountMotionParameters {
-  // Default primary axis parameters.
-  optional V1MotionOverrides primary_axis = 1;
-  // Default secondary axis parameters.
-  optional V1MotionOverrides secondary_axis = 2;
-}
-
-// Default enclosure motion settings.
-message V1EnclosureMotionParameters {
-  // Default rotation parameters.
-  optional V1MotionOverrides rotation_axis = 1;
-  // Default window frame parameters.
-  optional V1MotionOverrides window_axis = 2;
-  // Default shutter movement parameters.
-  optional V1MotionOverrides shutter_axis = 3;
-}
-
-message V1FocuserMotionParameters {
-  int32 id = 1;
-  V1MotionOverrides focuser_axis = 2;
-}
-
-message V1RotatorMotionParameters {
-  int32 id = 1;
-  V1MotionOverrides rotator_axis = 2;
-}
-
 
 message V1MountModelReplaceRequest {
   message MountModelReplacePoint {

@@ -51,3 +51,11 @@ are compiled.
 ```
 ./grpc_client <controller_ip> --controller-id <controller_id> --cert-dir <controller_certs>
 ```
+
+Without a demo flag, the client streams the observatory status as CSV. The other demos move the mount:
+
+| Flag | What it does |
+|---|---|
+| `--demo-offsets` | Holds the mount where it is and steps mount offsets around a square. |
+| `--demo-track` | Moves the primary axis at 15 arcsec/s for 30 seconds, in raw axis angles (`V1StreamMountTrajectory`). |
+| `--demo-sky` | Moves across the sky from where the mount points at 0.1 degrees/s in azimuth and 0.05 degrees/s in elevation for 30 seconds (`V1StreamSkyTrajectory`). |
